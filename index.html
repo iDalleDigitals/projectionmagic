@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProjectionMagic</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; background: #15130f; color: #ece6da; font: 14px/1.4 system-ui, sans-serif; }
+  #panel { width: 310px; flex: none; overflow-y: auto; padding: 18px; background: #1f1c17; }
+  #view { flex: 1; min-width: 0; min-height: 0; position: relative; }
+  #view canvas { position: absolute; inset: 0; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  h2 { font-size: 13px; margin: 20px 0 8px; color: #f0b45c; }
+  label { display: block; margin: 8px 0; }
+  label.row { display: flex; gap: 8px; align-items: center; }
+  output { float: right; font-variant-numeric: tabular-nums; color: #b9b0a0; }
+  input[type=range], select, input[type=file], button { width: 100%; accent-color: #f0b45c; font: inherit; }
+  button { margin-top: 6px; padding: 9px; border: 0; border-radius: 6px; background: #f0b45c; color: #1f1c17; font-weight: 600; cursor: pointer; }
+  p { color: #b9b0a0; font-size: 13px; }
+  #error { color: #ff9a80; }
+  @media (max-width: 700px) { body { flex-direction: column-reverse; } #panel { width: 100%; height: 50%; } }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="panel">
+  <h1>ProjectionMagic</h1>
+  <h2>Image</h2>
+  <label>Upload image <input type="file" id="file" accept="image/*"></label>
+  <div id="error" role="alert"></div>
+  <label>Placement
+    <select id="mode">
+      <option value="wrap">Wrapped around the plate</option>
+      <option value="flat">Flat, plate covers the middle</option>
+    </select>
+  </label>
+  <label class="row"><input type="checkbox" id="invert"> Invert light and dark</label>
+  <div id="imageSliders"></div>
+  <h2>Lid</h2>
+  <label class="row"><input type="checkbox" id="lid"> Cut an image out of the lid</label>
+  <div id="lidOptions" hidden>
+    <label>Lid image (same as the wall until you choose one) <input type="file" id="lidFile" accept="image/*"></label>
+    <label class="row"><input type="checkbox" id="lidInvert"> Cut out the light parts instead of the dark</label>
+    <div id="lidSliders"></div>
+  </div>
+  <h2>Printer: Bambu Lab P2S</h2>
+  <label>Nozzle
+    <select id="nozzle">
+      <option value="0.4">0.4 mm (included with the printer)</option>
+      <option value="0.2">0.2 mm (finer lines)</option>
+    </select>
+  </label>
+  <h2>Lamp (mm)</h2>
+  <div id="lampSliders"></div>
+  <h2>View</h2>
+  <div id="viewSliders"></div>
+  <label class="row"><input type="checkbox" id="explode"> Pull the parts apart</label>
+  <h2>3D print</h2>
+  <button data-part="top">Download top side STL</button>
+  <button data-part="right">Download right side STL</button>
+  <button data-part="bottom">Download bottom side STL</button>
+  <button data-part="left">Download left side STL</button>
+  <button data-part="plate">Download front plate STL</button>
+  <button data-part="mount">Download wall mount STL</button>
+  <p id="info"></p>
+</div>
+<div id="view"></div>
+
+<script src="lamp.js"></script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { STLExporter } from 'three/addons/exporters/STLExporter.js';
+
+const $ = id => document.getElementById(id);
+const PLATE_T = 3, PLATE_LIP = 5; // front plate thickness, and height of the lips that hold the sides
+const SIDES = ['right', 'top', 'left', 'bottom'];
+
+// Size limits below keep every part inside the P2S's 256 x 256 x 256 mm build volume.
+// ---- Controls: id, label, min, max, step, start
+const sliders = {
+  imageSliders: [
+    ['repeat', 'Repeats around', 1, 8, 1, 4],
+    ['zoom', 'Size', 0.2, 3, 0.05, 1],
+    ['moveX', 'Move sideways', -1, 1, 0.01, 0],
+    ['moveY', 'Move up', -1, 1, 0.01, 0],
+    ['cut', 'Cut-off between light and dark', 0.05, 0.95, 0.01, 0.5],
+  ],
+  lidSliders: [
+    ['lidSize', 'Size on lid', 0.1, 1, 0.01, 0.8],
+    ['lidCut', 'Cut-off between light and dark', 0.05, 0.95, 0.01, 0.5],
+  ],
+  lampSliders: [
+    ['plate', 'Front plate width', 100, 250, 1, 210],
+    ['box', 'Box width', 60, 234, 1, 160],
+    ['depth', 'Distance wall to plate', 50, 200, 1, 160],
+    ['led', 'LED distance from wall', 30, 190, 1, 130],
+    ['spread', 'Projection width on wall', 160, 1200, 10, 520],
+    ['wall', 'Side thickness', 0.8, 3, 0.1, 1.2],
+    ['wiring', 'Wiring space width', 30, 120, 1, 80],
+    ['source', 'Light source diameter', 0.5, 15, 0.5, 2],
+  ],
+  viewSliders: [['room', 'Room light', 0, 1, 0.01, 0.06]],
+};
+for (const [box, rows] of Object.entries(sliders)) for (const [id, text, min, max, step, value] of rows)
+  $(box).insertAdjacentHTML('beforeend', `<label>${text} <output id="${id}Out"></output>
+    <input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${value}"></label>`);
+
+function readParams() {
+  const cap = (id, lo, hi) => { $(id).value = Math.min(hi, Math.max(lo, +$(id).value)); };
+  // Keep the parts buildable: box behind the plate, LED clear of the plate, picture reaching past the plate.
+  cap('led', 0, +$('depth').value - 15);
+  cap('spread', +$('plate').value + 60, Infinity);
+  // Second limit keeps the picture's top edge on the sides at least 12 mm off the wall.
+  cap('box', 0, Math.min($('plate').value - 16, $('spread').value * (1 - 12 / $('led').value)));
+  const p = { mode: $('mode').value, invert: $('invert').checked, lid: $('lid').checked, lidInvert: $('lidInvert').checked, line: 2 * $('nozzle').value };
+  for (const [id] of Object.values(sliders).flat()) p[id] = $(id + 'Out').value = +$(id).value;
+  for (const id of ['plate', 'box', 'spread', 'wiring']) p[id] /= 2; // from here on half widths
+  p.screw = p.box - 9; // screw positions, in from the corners
+  // The wiring cone must miss the screws and the side grooves, and end below the top of the post.
+  const room = Math.floor(Math.min(p.screw * Math.SQRT2 - 9, p.box - 8, Lamp.postTop(p) - 5));
+  if (p.wiring > room) { p.wiring = room; $('wiring').value = $('wiringOut').value = 2 * room; }
+  return p;
+}
+
+// ---- Image: grayscale pixels, 0..1
+let image, lidImage; // lidImage stays empty until one is uploaded
+function toGray(source, w, h) {
+  const scale = Math.min(1, 800 / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * scale)); c.height = Math.max(1, Math.round(h * scale));
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); // transparent areas become light
+  g.drawImage(source, 0, 0, c.width, c.height);
+  const { data } = g.getImageData(0, 0, c.width, c.height);
+  const gray = new Float32Array(c.width * c.height);
+  for (let i = 0; i < gray.length; i++) gray[i] = (0.2126 * data[i * 4] + 0.7152 * data[i * 4 + 1] + 0.0722 * data[i * 4 + 2]) / 255;
+  return { w: c.width, h: c.height, gray };
+}
+
+function demoImage() {
+  const c = document.createElement('canvas'); c.width = 800; c.height = 260;
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, 800, 260);
+  g.fillStyle = '#000'; g.fillRect(0, 222, 800, 38);
+  [[60, 150], [135, 95], [215, 175], [300, 120], [370, 200], [455, 105], [530, 160], [610, 85], [675, 190], [750, 125]].forEach(([x, h]) => {
+    for (let k = 0; k < 4; k++) {
+      const top = 240 - h + k * h * 0.2, half = 14 + k * 9;
+      g.beginPath(); g.moveTo(x, top); g.lineTo(x - half, top + h * 0.34); g.lineTo(x + half, top + h * 0.34); g.fill();
+    }
+  });
+  image = toGray(c, 800, 260);
+}
+
+function lightAt(p) {
+  const { w, h, gray } = image, side = Math.min(w, h);
+  return (x, y) => {
+    let u, v; // pixels
+    if (p.mode === 'wrap') {
+      const { side, out, along } = Lamp.locate(x, y);
+      const turn = (1 - side - along / 2) / 4 - p.moveX; // clockwise from the top, a quarter per side
+      const across = (turn * p.repeat + 0.5) / p.zoom;
+      u = (across - Math.floor(across)) * w;
+      v = (1 - (out - p.plate) / (p.spread - p.plate) + p.moveY) * h;
+      v = Math.min(h - 1, Math.max(0, v));
+    } else {
+      const s = side / (2 * p.spread * p.zoom);
+      u = w / 2 + (x - p.moveX * p.spread) * s;
+      v = h / 2 - (y - p.moveY * p.spread) * s;
+    }
+    const inside = u >= 0 && u < w && v >= 0 && v < h;
+    return (inside ? gray[Math.floor(v) * w + Math.floor(u)] : 1) > p.cut !== p.invert;
+  };
+}
+
+// The lid picture keeps its shape and fits inside the lid; nothing is cut outside it.
+function lidCut(p, size) {
+  const { w, h, gray } = lidImage ?? image, scale = Math.max(w, h) / (size * p.lidSize);
+  return (x, y) => {
+    const u = Math.floor(w / 2 + x * scale), v = Math.floor(h / 2 - y * scale);
+    return u >= 0 && u < w && v >= 0 && v < h && gray[v * w + u] <= p.lidCut !== p.lidInvert;
+  };
+}
+
+// ---- Scene
+const view = $('view');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+view.append(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, 10, 10000);
+camera.position.set(330, 130, 900);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.minAzimuthAngle = -1.45; controls.maxAzimuthAngle = 1.45; // stay on the room side of the wall
+controls.minDistance = 150; controls.maxDistance = 3000;
+
+const ambient = new THREE.HemisphereLight(0xffffff, 0x998877);
+const sun = new THREE.DirectionalLight(0xffffff);
+sun.position.set(-400, 600, 900);
+const glow = new THREE.PointLight(0xffc98a, 3, 0, 0);
+scene.add(ambient, sun, glow);
+
+const plastic = new THREE.MeshStandardMaterial({ color: 0xd8d2c6, roughness: 0.8, flatShading: true });
+const parts = {};
+for (const name of [...SIDES, 'plate', 'mount']) scene.add(parts[name] = new THREE.Mesh(new THREE.BufferGeometry(), plastic));
+parts.plate.rotation.y = Math.PI; // modelled in print orientation: face down
+SIDES.forEach((name, side) => { // panels are modelled lying on their outer face
+  const [x, y] = Lamp.normal(side);
+  parts[name].setRotationFromMatrix(new THREE.Matrix4().makeBasis(new THREE.Vector3(y, -x, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(-x, -y, 0)));
+});
+const bulb = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), new THREE.MeshBasicMaterial({ color: 0xfff0c8 }));
+scene.add(bulb);
+
+// The wall traces rays back to a round light source through the real holes, so blur matches its size.
+// shortcut: treats the sides as thin sheets, trace both surfaces if thick walls with a big LED look wrong in print
+const uniforms = Object.fromEntries(['mask', 'box', 'led', 'source', 'zLo', 'zHi', 'plate', 'room'].map(k => [k, { value: null }]));
+scene.add(new THREE.Mesh(new THREE.PlaneGeometry(6000, 6000), new THREE.ShaderMaterial({
+  uniforms,
+  vertexShader: `varying vec2 w; void main() { w = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }`,
+  fragmentShader: `
+    uniform sampler2D mask; uniform float box, led, source, zLo, zHi, plate, room; varying vec2 w;
+    const int N = 64;
+    void main() {
+      float lit = 0.;
+      for (int i = 0; i < N; i++) {
+        float a = float(i) * 2.39996, c = 1. - (2. * float(i) + 1.) / float(N), z = led + .5 * source * c;
+        vec2 l = .5 * source * sqrt(1. - c * c) * vec2(cos(a), sin(a)), d = w - l;
+        vec2 t = (sign(d) * box - l) / (abs(d) + 1e-6) * sign(d); // where the ray meets each pair of sides
+        bool xSide = t.x < t.y;
+        float s = min(t.x, t.y);
+        if (s >= 1.) { lit += 1.; continue; } // inside the box
+        vec2 q = l + s * d;
+        float side = xSide ? (d.x > 0. ? 0. : 2.) : (d.y > 0. ? 1. : 3.);
+        float along = (xSide ? q.y * sign(d.x) : -q.x * sign(d.y)) / box;
+        float v = (z * (1. - s) - zLo) / (zHi - zLo);
+        if (v > 0. && v < 1.) lit += texture2D(mask, vec2((side + clamp(along * .5 + .5, .001, .999)) / 4., v)).r;
+      }
+      float f = (plate * plate + led * led) / (dot(w, w) + led * led);
+      vec3 c = vec3(.86, .84, .8) * (room * .7 + vec3(1., .74, .42) * 8. * pow(f, 1.5) * lit / float(N));
+      gl_FragColor = vec4(1. - exp(-c), 1.);
+      #include <colorspace_fragment>
+    }`,
+})));
+
+const circle = (r, x, y) => new THREE.Path().absarc(x, y, r, 0, 2 * Math.PI);
+const square = (half, Type = THREE.Path) => new Type([[-half, -half], [half, -half], [half, half], [-half, half]].map(c => new THREE.Vector2(...c)));
+// Solid slabs with holes, stacked and overlapping by 0.5 mm; slicers merge overlapping bodies.
+function stack(...slabs) {
+  const pos = [];
+  for (const { shape, holes = [], z, height, geometry } of slabs) {
+    if (shape) shape.holes = holes;
+    const g = geometry ?? new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false, curveSegments: 48 }).translate(0, 0, z);
+    for (const v of g.attributes.position.array) pos.push(Math.round(v * 1e4) / 1e4 + 0); // welds seams; + 0 turns -0 into 0
+  }
+  const g = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.computeVertexNormals();
+  return g;
+}
+// Two square lips with a groove between them for the sides.
+function lips(p, z, height) {
+  const inner = p.box - Lamp.FIT, outer = p.box + p.wall + Lamp.FIT;
+  return [
+    { shape: square(inner, THREE.Shape), holes: [square(inner - Lamp.LIP)], z, height },
+    { shape: square(outer + Lamp.LIP, THREE.Shape), holes: [square(outer)], z, height },
+  ];
+}
+// Base plate of the wall mount: open behind the wiring cone, with a cable slot out to the bottom edge.
+function mountBase(half, hole) {
+  const slot = 4, y = -Math.sqrt(hole ** 2 - slot ** 2), from = Math.atan2(y, -slot), turn = 2 * Math.PI - 2 * Math.asin(slot / hole);
+  const arc = Array.from({ length: 97 }, (_, i) => [hole * Math.cos(from - turn * i / 96), hole * Math.sin(from - turn * i / 96)]);
+  return new THREE.Shape([[-half, -half], [-slot, -half], ...arc, [slot, -half], [half, -half], [half, half], [-half, half]].map(c => new THREE.Vector2(...c)));
+}
+// Hollow cone for the wiring that narrows at 45 degrees (prints without supports) into the hollow LED post.
+function conePost(p) {
+  const { POST, BORE, FLOOR } = Lamp, z = FLOOR - 0.5, thick = POST - BORE, neck = z + p.wiring - POST, top = Lamp.postTop(p);
+  const outline = [[p.wiring, z], [POST, neck], [POST, top], [BORE, top], [BORE, neck], [p.wiring - thick, z], [p.wiring, z]];
+  return new THREE.LatheGeometry(outline.map(c => new THREE.Vector2(...c)), 96).rotateX(Math.PI / 2).toNonIndexed();
+}
+
+function setGeometry(name, g) { parts[name].geometry.dispose(); parts[name].geometry = g; }
+
+// The printable meshes are heavy, so while a slider moves only the wall picture updates and these follow just after.
+let buildParts = null, partsTimer;
+function flushParts() { clearTimeout(partsTimer); buildParts?.(); buildParts = null; }
+
+function build() {
+  const p = readParams(), light = lightAt(p);
+  const panels = SIDES.map((_, side) => Lamp.makePanel(p, side, light));
+  const { nc, rows, zLo, zHi } = panels[0];
+  const lidSize = 2 * (p.box - Lamp.FIT - Lamp.LIP) - 4; // stay inside the lips on the back
+  const lid = p.lid ? Lamp.makeLid(p, lidSize, lidCut(p, lidSize)) : { loops: [], islands: 0 };
+  buildParts = () => {
+    panels.forEach((panel, side) => {
+      const { pos, idx } = Lamp.panelMesh(p, panel);
+      const g = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(pos, 3)).setIndex(idx);
+      g.computeVertexNormals();
+      setGeometry(SIDES[side], g);
+    });
+    // The lid is printed face down, so x is mirrored.
+    const holes = lid.loops.map(loop => new THREE.Path(loop.map(([x, y]) => new THREE.Vector2(-x, y))));
+    setGeometry('plate', stack({ shape: square(p.plate, THREE.Shape), holes, z: 0, height: PLATE_T }, ...lips(p, PLATE_T - 0.5, PLATE_LIP + 0.5)));
+  };
+  $('lidOptions').hidden = !p.lid;
+  clearTimeout(partsTimer);
+  partsTimer = setTimeout(() => { flushParts(); render(); }, 250);
+
+  const s = p.screw;
+  setGeometry('mount', stack(
+    { shape: mountBase(p.box + p.wall + Lamp.FIT + Lamp.LIP, p.wiring - Lamp.POST + Lamp.BORE), z: 0, height: Lamp.FLOOR,
+      holes: [[s, s], [-s, s], [-s, -s], [s, -s]].map(([x, y]) => circle(2.25, x, y)) },
+    { geometry: conePost(p) },
+    ...lips(p, Lamp.FLOOR - 0.5, Lamp.LIP_TOP - Lamp.FLOOR + 0.5),
+  ));
+
+  const holes = new Uint8Array(4 * nc * rows); // the four sides next to each other
+  for (const { side, solid } of panels) for (let j = 0; j < rows; j++) for (let i = 0; i < nc; i++)
+    holes[(j * 4 + side) * nc + i] = solid[j * nc + i] ? 0 : 255;
+  uniforms.mask.value?.dispose();
+  const tex = new THREE.DataTexture(holes, 4 * nc, rows, THREE.RedFormat);
+  tex.unpackAlignment = 1; tex.needsUpdate = true;
+  uniforms.mask.value = tex;
+  for (const k of ['box', 'led', 'source', 'plate', 'room']) uniforms[k].value = p[k];
+  uniforms.zLo.value = zLo; uniforms.zHi.value = zHi;
+
+  ambient.intensity = 0.05 + p.room * 2; sun.intensity = p.room * 2.5;
+  glow.position.z = p.led;
+  const gap = $('explode').checked ? 1 : 0;
+  parts.mount.position.z = 0;
+  SIDES.forEach((name, side) => {
+    const [x, y] = Lamp.normal(side), r = p.box + p.wall + gap * 50;
+    parts[name].position.set(x * r, y * r, gap * 70);
+  });
+  parts.plate.position.z = p.depth + PLATE_T + gap * 170;
+  bulb.scale.setScalar(p.source / 2); bulb.position.z = p.led;
+
+  const loose = panels.reduce((n, panel) => n + panel.islands, lid.islands), width = 2 * (p.box + p.wall);
+  $('info').textContent = `Each side is ${width.toFixed(0)} x ${p.depth - Lamp.FLOOR} mm, front plate ${2 * p.plate} mm square. `
+    + `${loose} loose part${loose === 1 ? ' is' : 's are'} tied in place with thin bridges. `
+    + `In Bambu Studio, keep the parts lying as they load, with supports off, and choose the ${$('nozzle').value} mm nozzle. Use matte black PETG for the sides, since it handles LED heat better than PLA. `
+    + `Lead the cable through the slot at the bottom of the wall mount, join it inside the cone and take the wires up the hollow post (${2 * Lamp.BORE} mm bore). `
+    + `The centre of the light must sit ${(p.led - Lamp.postTop(p)).toFixed(0)} mm above the top of the post, and it must shine back towards the wall as well as forwards. Screw the mount to the wall, then slide in the sides and push on the front plate.`;
+  render();
+}
+
+function render() { renderer.render(scene, camera); }
+function resize() {
+  renderer.setSize(view.clientWidth, view.clientHeight);
+  camera.aspect = view.clientWidth / view.clientHeight; camera.updateProjectionMatrix();
+  render();
+}
+controls.addEventListener('change', render);
+new ResizeObserver(resize).observe(view);
+
+// ---- Events
+let queued = false;
+$('panel').addEventListener('input', e => {
+  if (e.target.type === 'file' || queued) return;
+  queued = true;
+  requestAnimationFrame(() => { queued = false; build(); });
+});
+for (const id of ['file', 'lidFile']) $(id).addEventListener('change', async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  $('error').textContent = '';
+  const img = new Image();
+  img.src = URL.createObjectURL(file);
+  try {
+    await img.decode();
+    const loaded = toGray(img, img.naturalWidth || 800, img.naturalHeight || 800); // some SVGs have no size
+    if (id === 'file') image = loaded; else lidImage = loaded;
+    build();
+  } catch { $('error').textContent = `Could not read ${file.name}. Try a PNG or JPG.`; }
+  URL.revokeObjectURL(img.src);
+});
+$('panel').addEventListener('click', e => {
+  const name = e.target.dataset.part;
+  if (!name) return;
+  flushParts();
+  const data = new STLExporter().parse(new THREE.Mesh(parts[name].geometry), { binary: true });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([data], { type: 'model/stl' }));
+  a.download = `lamp-${name}.stl`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+});
+
+demoImage();
+build();
+</script>
+</body>
+</html>
